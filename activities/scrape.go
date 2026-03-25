@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/playwright-community/playwright-go"
+	"go.temporal.io/sdk/activity"
 )
 
 type StoryURL struct {
@@ -24,18 +25,26 @@ type HNScraper struct {
 	page    playwright.Page
 }
 
-// ensurePage lazily initializes the browser. Called at the start of every activity
-// so that if the worker restarts mid-workflow, any activity can recover on its own.
+// ensurePage lazily initializes the browser, or re-initializes it if the browser
+// process has crashed. Called at the start of every activity so any activity can
+// independently recover — whether the worker restarted or the browser process died.
 func (s *HNScraper) ensurePage() error {
-	if s.page != nil {
+	// browser.IsConnected() returns false if the browser process has crashed.
+	// s.page != nil only tells us a page was created, not that the browser is still alive.
+	if s.page != nil && s.browser != nil && s.browser.IsConnected() {
 		return nil
 	}
+
+	// Tear down whatever remains of the dead session before starting fresh.
 	if s.browser != nil {
 		s.browser.Close()
+		s.browser = nil
 	}
 	if s.pw != nil {
 		s.pw.Stop()
+		s.pw = nil
 	}
+	s.page = nil
 
 	pw, err := playwright.Run()
 	if err != nil {
@@ -55,18 +64,31 @@ func (s *HNScraper) ensurePage() error {
 	if err != nil {
 		return fmt.Errorf("could not create page: %w", err)
 	}
+
 	s.page = page
 	return nil
 }
 
 // StartPlaywrightActivity is the explicit "boot the browser" step.
-// Forces a fresh session even if one already exists (safe on Temporal retry).
+// Forces a fresh session — sets page nil so ensurePage always re-initializes.
 func (s *HNScraper) StartPlaywrightActivity(ctx context.Context) error {
+	activity.RecordHeartbeat(ctx, "starting browser")
+	// Force re-initialization even if a previous session exists.
+	if s.browser != nil {
+		s.browser.Close()
+		s.browser = nil
+	}
+	if s.pw != nil {
+		s.pw.Stop()
+		s.pw = nil
+	}
 	s.page = nil
 	return s.ensurePage()
 }
 
+// NavigateToHackerNewsActivity navigates the browser to the HN homepage.
 func (s *HNScraper) NavigateToHackerNewsActivity(ctx context.Context) error {
+	activity.RecordHeartbeat(ctx, "navigating to HN")
 	if err := s.ensurePage(); err != nil {
 		return err
 	}
@@ -78,6 +100,7 @@ func (s *HNScraper) NavigateToHackerNewsActivity(ctx context.Context) error {
 
 // ScrapeHNActivity navigates to the listing page and returns all stories on it.
 func (s *HNScraper) ScrapeHNActivity(ctx context.Context, pageURL string) ([]StoryURL, error) {
+	activity.RecordHeartbeat(ctx, "scraping listing", pageURL)
 	if err := s.ensurePage(); err != nil {
 		return nil, err
 	}
@@ -93,6 +116,7 @@ func (s *HNScraper) ScrapeHNActivity(ctx context.Context, pageURL string) ([]Sto
 // NavigateToCommentsActivity navigates to a story's comments page.
 // Returns the URL so the next activity can re-navigate if the worker restarted.
 func (s *HNScraper) NavigateToCommentsActivity(ctx context.Context, storyID string) (string, error) {
+	activity.RecordHeartbeat(ctx, "navigating to comments", storyID)
 	if err := s.ensurePage(); err != nil {
 		return "", err
 	}
@@ -109,6 +133,7 @@ func (s *HNScraper) NavigateToCommentsActivity(ctx context.Context, storyID stri
 // ScrapeTopTwoCommentsActivity navigates to commentsURL and extracts the top two comments.
 // Takes the URL explicitly so it can self-recover if the browser session was reset.
 func (s *HNScraper) ScrapeTopTwoCommentsActivity(ctx context.Context, commentsURL string) ([]string, error) {
+	activity.RecordHeartbeat(ctx, "scraping comments", commentsURL)
 	if err := s.ensurePage(); err != nil {
 		return nil, err
 	}
@@ -124,6 +149,7 @@ func (s *HNScraper) ScrapeTopTwoCommentsActivity(ctx context.Context, commentsUR
 // NavigateToNextPageActivity navigates back to the listing page and returns the next page URL.
 // Must re-navigate to the listing because the browser is on the last story's comments page.
 func (s *HNScraper) NavigateToNextPageActivity(ctx context.Context, currentListingURL string) (string, error) {
+	activity.RecordHeartbeat(ctx, "navigating to next page", currentListingURL)
 	if err := s.ensurePage(); err != nil {
 		return "", err
 	}
@@ -157,24 +183,29 @@ func scrapeCurrentPage(page playwright.Page) ([]StoryURL, error) {
 	return stories, nil
 }
 
-// scrapeTopTwoComments extracts the text of the first two comments on a story page.
-// Returns fewer than 2 if the story has 0 or 1 comments — handled gracefully.
+// scrapeTopTwoComments extracts the text of the first two root-level comments.
+// Replies are excluded — HN marks indent level via width on a spacer img inside
+// td.ind: width="0" means root-level, width="40"/"80"/etc. means a reply.
 func scrapeTopTwoComments(page playwright.Page) ([]string, error) {
-	commentNodes, err := page.Locator(".comment-tree .commtext").All()
+	rows, err := page.Locator("tr.athing.comtr").All()
 	if err != nil {
-		return nil, fmt.Errorf("failed to locate comments: %w", err)
+		return nil, fmt.Errorf("failed to locate comment rows: %w", err)
 	}
 
-	limit := 2
-	if len(commentNodes) < limit {
-		limit = len(commentNodes)
-	}
+	var comments []string
+	for _, row := range rows {
+		if len(comments) == 2 {
+			break
+		}
 
-	comments := make([]string, 0, limit)
-	for i := 0; i < limit; i++ {
-		text, err := commentNodes[i].InnerText()
+		width, err := row.Locator("td.ind img").GetAttribute("width")
+		if err != nil || width != "0" {
+			continue // reply — skip
+		}
+
+		text, err := row.Locator(".commtext").InnerText()
 		if err != nil {
-			return nil, fmt.Errorf("failed reading comment %d: %w", i+1, err)
+			return nil, fmt.Errorf("failed reading comment text: %w", err)
 		}
 		comments = append(comments, strings.TrimSpace(text))
 	}
